@@ -96,10 +96,18 @@ def process(paths, output):
     if output in paths: raise ValueError('输出不能覆盖输入报告')
     reports=[read(p) for p in paths]
     allkeys=list(dict.fromkeys(k for r in reports for k in r['fits']))
-    chosen={}; audit=[]
+    chosen={}; audit=[]; nonbinding=set()
     for k in allkeys:
         candidates=[(r,r['fits'][k]) for r in reports if k in r['fits']]
         valid=[(r,f) for r,f in candidates if not f['reasons']]
+        # Low signal is a reportable outcome, not a valid kinetic-fit selection.
+        all_low = all(f['response'] is not None and f['response'] < 10 for r,f in candidates)
+        if all_low:
+            high = [(r,f) for r,f in candidates if math.isclose(f['cmax'], 1e-6, rel_tol=1e-9)]
+            if len(high) != 1:
+                raise ValueError(f'{k}: 无结合结果需有且仅有一份最高浓度1000nM报告')
+            chosen[k] = high[0]
+            nonbinding.add(k)
         if valid:
             cmin=min(f['cmax'] for r,f in valid)
             best=[(r,f) for r,f in valid if math.isclose(f['cmax'],cmin,rel_tol=1e-9)]
@@ -107,7 +115,11 @@ def process(paths, output):
             chosen[k]=best[0]
         for r,f in candidates:
             selected=k in chosen and chosen[k][0] is r
-            audit.append([*k,r['path'].name,f['cmax'],f['response'],f['kd'],f['rmax'],f['sd'],'入选' if selected else '淘汰','；'.join(f['reasons']) if f['reasons'] else ('' if selected else '已有更低浓度合格报告')])
+            status = ('保留（无结合）' if k in nonbinding else '入选') if selected else '淘汰'
+            reason = '；'.join(f['reasons']) if f['reasons'] else ('' if selected else '已有更低浓度合格报告')
+            if selected and k in nonbinding:
+                reason = '无结合：按1000nM报告保留原数据和曲线；原拟合参数不视为合格拟合。' + reason
+            audit.append([*k,r['path'].name,f['cmax'],f['response'],f['kd'],f['rmax'],f['sd'],status,reason])
     out=openpyxl.Workbook();out.remove(out.active)
     headers={'Kinetic Snapshot':1,'Kinetic Tables':5,'Report Point Analyte':3,'Report Point Immobilization':3}
     for name,h in headers.items():
@@ -117,7 +129,13 @@ def process(paths, output):
         for merged in src.merged_cells.ranges:
             if merged.max_row<=h: dst.merge_cells(str(merged))
         dst.freeze_panes=f'A{h+1}'
-        if name=='Kinetic Snapshot': dst.column_dimensions['R'].width=(560-5)/7
+        if name=='Kinetic Snapshot':
+            dst.column_dimensions['R'].width=(560-5)/7
+            dst.cell(1,19,'结论'); dst.cell(1,20,'来源报告')
+            dst.column_dimensions['S'].width=22; dst.column_dimensions['T'].width=30
+        if name=='Kinetic Tables':
+            dst.cell(h,14,'结论'); dst.cell(h,15,'来源报告')
+            dst.column_dimensions['N'].width=22; dst.column_dimensions['O'].width=30
         dr=h+1
         for k,(r,f) in chosen.items():
             src=r['w'][name]
@@ -129,7 +147,13 @@ def process(paths, output):
             if not rows: raise ValueError(f'{r["path"].name}: {name} 缺少 {k} 的对应数据')
             for rr in rows:
                 copyrow(src,rr,dst,dr)
-                if name=='Kinetic Snapshot': add_image(src,rr,dst,dr)
+                if name=='Kinetic Snapshot':
+                    add_image(src,rr,dst,dr)
+                    dst.cell(dr,19,'无结合' if k in nonbinding else '拟合合格')
+                    dst.cell(dr,20,r['path'].name)
+                if name=='Kinetic Tables':
+                    dst.cell(dr,14,'无结合' if k in nonbinding else '拟合合格')
+                    dst.cell(dr,15,r['path'].name)
                 dr+=1
     # The original Kinetic Array is a whole-run overview image and cannot represent a mixed-source selection.
     s=out.create_sheet('Kinetic Array',1);s['A1']='混合报告不沿用原始整板总览；各分子拟合曲线见 Kinetic Snapshot。'
@@ -139,8 +163,15 @@ def process(paths, output):
     for c in s[1]:c.font=Font(bold=True)
     for col in ('C','D','K'):s.column_dimensions[col].width=55
     for col in ('E','F','G','H','I'):s.column_dimensions[col].width=20
+    s=out.create_sheet('结果汇总')
+    s.append(['Bay','Position','Ligand Name','结论','来源报告','最高浓度(M)','Response(RU)','KD(M)','Rmax','Res sd','备注'])
+    for k,(r,f) in chosen.items():
+        s.append([*k,'无结合' if k in nonbinding else '拟合合格',r['path'].name,f['cmax'],f['response'],f['kd'],f['rmax'],f['sd'], '按1000nM原结果汇报，不视为合格拟合' if k in nonbinding else ''])
+    s.freeze_panes='A2'; s.auto_filter.ref=s.dimensions
+    for col in ('C','E','K'): s.column_dimensions[col].width=55
+    for col in ('D','F','G','H','I','J'): s.column_dimensions[col].width=20
     s=out.create_sheet('规则说明')
-    for text in ['最高浓度从 Report Point Analyte G列读取，单位 M，不使用文件名。','按 Bay + Position + Ligand Name 匹配。','最高浓度对应的 I列 Response≥10；重复最高浓度注射全部需达标。','最高浓度≥10×KD(M列)，且 0≤Res sd(Q列)<10%×Rmax(O列)，KD和Rmax必须>0。','多份通过时选最高浓度最低者；只有1000nM通过时自然只考虑该报告。','筛选明细记录每份候选的结果；缺少分子的报告不产生候选。','未沿用原始整板总览图，避免与混合筛选结果不一致。','源文件保持不变；兼容原模板短于8位的ARGB颜色编码。']:
+    for text in ['最高浓度从 Report Point Analyte G列读取，单位 M，不使用文件名。','按 Bay + Position + Ligand Name 匹配。','结合候选要求最高浓度对应的 I列 Response≥10；重复最高浓度注射全部需达标。','各报告最高浓度Response均<10RU时，判定无结合，必须按最高浓度1000nM报告保留全部对应数据和曲线，不因KD或残差条件删除。缺失Response不判无结合。','无结合行在Kinetic Snapshot、Kinetic Tables和结果汇总中明确标记；保留的原拟合参数不视为合格拟合。','最高浓度≥10×KD(M列)，且 0≤Res sd(Q列)<10%×Rmax(O列)，KD和Rmax必须>0。','多份通过时选最高浓度最低者；只有1000nM通过时自然只考虑该报告。','筛选明细记录每份候选的结果；缺少分子的报告不产生候选。','未沿用原始整板总览图，避免与混合筛选结果不一致。','源文件保持不变；兼容原模板短于8位的ARGB颜色编码。']:
         s.append([text])
     s.column_dimensions['A'].width=110
     output.parent.mkdir(parents=True,exist_ok=True)
@@ -164,13 +195,13 @@ def process(paths, output):
             im.anchor = OneCellAnchor(_from=AnchorMarker(col=17,row=rr,colOff=int((560-width)/2*9525),rowOff=int((180-height)/2*9525)),ext=XDRPositiveSize2D(int(width*9525),int(height*9525)))
             sheet.row_dimensions[rr+1].height = 135
         w.save(formatted / f'{index}_{path.stem}_排版.xlsx')
-    return dict(molecules=len(allkeys),selected=len(chosen),excluded=len(allkeys)-len(chosen),sources=dict(counts))
+    return dict(molecules=len(allkeys),selected=len(chosen),binding_selected=len(chosen)-len(nonbinding),no_binding=len(nonbinding),excluded=len(allkeys)-len(chosen),sources=dict(counts))
 
 if __name__=='__main__':
     try:
         result=process(sys.argv[2:],sys.argv[1])
         Path(str(sys.argv[1])+'.log.txt').write_text('处理完成\n'+json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')
-        print(result)
+        print(json.dumps(result,ensure_ascii=True))
     except Exception as e:
         import traceback
         if len(sys.argv)>1:Path(str(sys.argv[1])+'.log.txt').write_text(traceback.format_exc(),encoding='utf-8')

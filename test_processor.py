@@ -46,7 +46,27 @@ class ScreeningTests(unittest.TestCase):
     def test_kd_failure_and_invalid(self):
         self.run_case([(1e-7,20,2e-8,9,100),(3e-7,20,'N/A',9,100),(1e-6,20,1e-8,9,100)],1,2)
     def test_all_response_low(self):
-        self.run_case([(1e-7,9,1e-8,9,100),(3e-7,9,1e-8,9,100),(1e-6,9,1e-8,9,100)],0)
+        self.run_case([(1e-7,9,1e-8,9,100),(3e-7,9,1e-8,9,100),(1e-6,9,1e-8,9,100)],1,2)
+    def test_nonbinding_keeps_invalid_fit_and_marks_report(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            paths=self.fixtures(root,[(1e-7,1,1e-8,9,100),(3e-7,2,1e-8,9,100),(1.0000000000000002e-6,-1,'N/A','N/A','N/A')])
+            result=process(paths,root/'out.xlsx')
+            self.assertEqual(result['no_binding'],1)
+            self.assertEqual(result['binding_selected'],0)
+            self.assertEqual(result['excluded'],0)
+            w=openpyxl.load_workbook(root/'out.xlsx')
+            self.assertEqual(w['Kinetic Snapshot']['S2'].value,'无结合')
+            self.assertEqual(w['Kinetic Snapshot']['T2'].value,'2.xlsx')
+            self.assertEqual(w['Kinetic Snapshot']['M2'].value,'N/A')
+            self.assertEqual(w['Kinetic Tables']['N6'].value,'无结合')
+            self.assertEqual(w['结果汇总']['D2'].value,'无结合')
+            self.assertEqual(len(w['Kinetic Snapshot']._images),1)
+            self.assertIn('保留（无结合）',[r[9] for r in w['筛选明细'].iter_rows(min_row=2,values_only=True)])
+
+    def test_missing_response_is_not_nonbinding(self):
+        self.run_case([(1e-7,1,1e-8,9,100),(3e-7,2,1e-8,9,100),(1e-6,None,1e-8,9,100)],0)
+
     def test_input_guard(self):
         with self.assertRaises(ValueError):process(['a','a','b'],'out.xlsx')
 
