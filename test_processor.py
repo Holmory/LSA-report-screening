@@ -3,7 +3,7 @@ from pathlib import Path
 from PIL import Image as PILImage
 import openpyxl
 from openpyxl.drawing.image import Image
-from processor import process
+from processor import process, read
 
 class ScreeningTests(unittest.TestCase):
     def fixtures(self,root,values):
@@ -28,6 +28,8 @@ class ScreeningTests(unittest.TestCase):
             before=[p.read_bytes() for p in paths]
             result=process(paths,root/'output.xlsx')
             self.assertEqual(result['selected'],expected)
+            self.assertEqual(result['excluded'],0)
+            self.assertEqual(result['count_check'],'通过')
             if source is not None:self.assertEqual(result['sources'],{f'{source}.xlsx':1})
             self.assertEqual(before,[p.read_bytes() for p in paths])
             w=openpyxl.load_workbook(root/'output.xlsx');s=w['Kinetic Snapshot']
@@ -42,7 +44,7 @@ class ScreeningTests(unittest.TestCase):
     def test_only_1000_response_passes(self):
         self.run_case([(1e-7,9,1e-8,9,100),(3e-7,9.9,1e-8,9,100),(1e-6,10,1e-8,9,100)],1,2)
     def test_sd_boundary_strict(self):
-        self.run_case([(1e-7,20,1e-8,10,100),(3e-7,20,1e-8,11,100),(1e-6,20,1e-8,12,100)],0)
+        self.run_case([(1e-7,20,1e-8,10,100),(3e-7,20,1e-8,11,100),(1e-6,20,1e-8,12,100)],1,2)
     def test_kd_failure_and_invalid(self):
         self.run_case([(1e-7,20,2e-8,9,100),(3e-7,20,'N/A',9,100),(1e-6,20,1e-8,9,100)],1,2)
     def test_all_response_low(self):
@@ -65,7 +67,101 @@ class ScreeningTests(unittest.TestCase):
             self.assertIn('保留（无结合）',[r[9] for r in w['筛选明细'].iter_rows(min_row=2,values_only=True)])
 
     def test_missing_response_is_not_nonbinding(self):
-        self.run_case([(1e-7,1,1e-8,9,100),(3e-7,2,1e-8,9,100),(1e-6,None,1e-8,9,100)],0)
+        self.run_case([(1e-7,1,1e-8,9,100),(3e-7,2,1e-8,9,100),(1e-6,None,1e-8,9,100)],1,2)
+
+    def reorder_snapshot(self,path,order,shift=0):
+        w=openpyxl.load_workbook(path);s=w['Kinetic Snapshot']
+        values=list(s.values)
+        for rr,row in enumerate(values,1):
+            for col,oldcol in enumerate(order,1):s.cell(rr,col,row[oldcol-1])
+        for im in s._images:
+            im.anchor._from.col=order.index(im.anchor._from.col+1)
+            im.anchor._from.row+=shift
+        if shift:s.insert_rows(1,shift)
+        w.save(path)
+
+    def test_kd_different_column_rows_and_mixed_layout_alignment(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            paths=self.fixtures(root,[(1e-7,20,2e-8,9,100),(3e-7,20,1e-8,9,100),(1e-6,20,1e-8,9,100)])
+            self.reorder_snapshot(paths[1],list(range(1,9))+[13,14,15,16,17,18,9,10,11,12],3)
+            w=openpyxl.load_workbook(paths[1]);w['Kinetic Snapshot']['I4']='  kd \n（ M ） ';w.save(paths[1])
+            r=read(paths[1]);self.assertEqual(r['schema']['cols']['kd'],9)
+            self.assertEqual(next(iter(r['fits'].values()))['kd'],1e-8)
+            result=process(paths,root/'output.xlsx')
+            self.assertEqual(result['sources'],{'1.xlsx':1})
+            s=openpyxl.load_workbook(root/'output.xlsx')['Kinetic Snapshot']
+            self.assertEqual(s['M2'].value,1e-8)
+            self.assertEqual(s['O2'].value,100)
+            self.assertEqual(s['Q2'].value,9)
+            self.assertEqual(s['T2'].value,'1.xlsx')
+            self.assertEqual(s._images[0].anchor._from.col,17)
+            self.assertEqual(s._images[0].anchor._from.row,1)
+
+    def test_first_report_kd_moved(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            paths=self.fixtures(root,[(1e-7,20,1e-8,9,100),(3e-7,20,1e-8,9,100),(1e-6,20,1e-8,9,100)])
+            order=list(range(1,19));order[8],order[12]=order[12],order[8]
+            self.reorder_snapshot(paths[0],order)
+            result=process(paths,root/'output.xlsx')
+            self.assertEqual(result['sources'],{'0.xlsx':1})
+            s=openpyxl.load_workbook(root/'output.xlsx')['Kinetic Snapshot']
+            self.assertEqual(s['I1'].value,'KD (M)')
+            self.assertEqual(s['I2'].value,1e-8)
+            self.assertEqual(s['M2'].value,1)
+
+    def test_fallback_keeps_failed_fit_and_reason(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            paths=self.fixtures(root,[(1e-7,20,2e-8,9,100),(3e-7,20,1e-7,9,100),(1e-6,20,'N/A',12,100)])
+            result=process(paths,root/'output.xlsx')
+            self.assertEqual(result['failed_fit_retained'],1)
+            self.assertEqual(result['binding_selected'],0)
+            self.assertEqual(result['excluded'],0)
+            s=openpyxl.load_workbook(root/'output.xlsx')
+            self.assertEqual(s['Kinetic Snapshot']['T2'].value,'2.xlsx')
+            self.assertEqual(s['Kinetic Snapshot']['S2'].value,'拟合未通过（1000nM保留）')
+            self.assertEqual(s['Kinetic Snapshot']['M2'].value,'N/A')
+            self.assertEqual(s['Kinetic Tables']['N6'].value,'拟合未通过（1000nM保留）')
+            self.assertEqual(s['结果汇总']['D2'].value,'拟合未通过（1000nM保留）')
+            self.assertIn('保留（拟合未通过）',[r[9] for r in s['筛选明细'].iter_rows(min_row=2,values_only=True)])
+
+    def test_missing_1000_fallback_reports_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            paths=self.fixtures(root,[(1e-7,20,2e-8,9,100),(3e-7,20,1e-7,9,100),(5e-7,20,'N/A',12,100)])
+            with self.assertRaisesRegex(ValueError,'1000nM'):
+                process(paths,root/'output.xlsx')
+            self.assertFalse((root/'output.xlsx').exists())
+
+    def test_kd_header_does_not_match_dissociation_rate_or_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            paths=self.fixtures(root,[(1e-7,20,1e-8,9,100)]*3)
+            w=openpyxl.load_workbook(paths[0]);s=w['Kinetic Snapshot']
+            s['M1']='KD (M) Error';s['K1']='kd (s-1)';w.save(paths[0])
+            with self.assertRaisesRegex(ValueError,'未找到KD'):
+                read(paths[0])
+
+    def test_mismatched_samples_stop_instead_of_silent_loss(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            paths=self.fixtures(root,[(1e-7,20,1e-8,9,100),(3e-7,20,1e-8,9,100),(1e-6,20,1e-8,9,100)])
+            w=openpyxl.load_workbook(paths[1]);w['Kinetic Snapshot']['D2']='different';w['Report Point Analyte']['D4']='different';w.save(paths[1])
+            with self.assertRaisesRegex(ValueError,'样品集合'):
+                process(paths,root/'output.xlsx')
+            self.assertFalse((root/'output.xlsx').exists())
+
+    def test_count_check_in_output(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            paths=self.fixtures(root,[(1e-7,20,1e-8,11,100),(3e-7,20,1e-8,11,100),(1e-6,20,1e-8,11,100)])
+            result=process(paths,root/'output.xlsx')
+            self.assertEqual(result['molecules'],result['selected'])
+            w=openpyxl.load_workbook(root/'output.xlsx')
+            self.assertEqual(w['数量核对']['B5'].value,1)
+            self.assertEqual(w['数量核对']['C5'].value,'与三份原报告一致，每个样品一条结果')
 
     def test_input_guard(self):
         with self.assertRaises(ValueError):process(['a','a','b'],'out.xlsx')
