@@ -3,10 +3,12 @@ import copy, io, math, re, sys, zipfile, json, os, tempfile
 from pathlib import Path
 from collections import defaultdict
 import openpyxl
-from openpyxl.drawing.image import Image
-from openpyxl.drawing.spreadsheet_drawing import OneCellAnchor, AnchorMarker
-from openpyxl.drawing.xdr import XDRPositiveSize2D
+import xlsxwriter
+from xml.etree import ElementTree as ET
+
 from openpyxl.styles import Font, Alignment
+
+VERSION = "1.3"
 
 
 def load(path):
@@ -122,15 +124,64 @@ def copyrow(src, sr, dst, dr):
     dst.row_dimensions[dr].height=src.row_dimensions[sr].height
 
 
-def add_image(src, row, dst, newrow, source_col=18, dest_col=18):
-    found=[im for im in src._images if hasattr(im.anchor,'_from') and im.anchor._from.row==row-1 and im.anchor._from.col==source_col-1]
-    if len(found)!=1: raise ValueError(f'{src.title} 第{row}行曲线数量异常: {len(found)}')
-    im=found[0]; img=Image(io.BytesIO(im._data()))
-    # Fixed cell 560×180px with padding; aspect ratio preserved.
-    scale=min(544/img.width,164/img.height)
-    width,height=img.width*scale,img.height*scale
-    img.anchor=OneCellAnchor(_from=AnchorMarker(col=dest_col-1,row=newrow-1,colOff=int((560-width)/2*9525),rowOff=int((180-height)/2*9525)),ext=XDRPositiveSize2D(int(width*9525),int(height*9525)))
-    dst.add_image(img);dst.row_dimensions[newrow].height=135
+def curve_bytes(src, row, column):
+    matches = [im for im in src._images if hasattr(im.anchor, '_from')
+               and (im.anchor._from.row, im.anchor._from.col) == (row-1, column-1)]
+    if len(matches) != 1:
+        raise ValueError(f'{src.title} 第{row}行曲线数量异常: {len(matches)}')
+    return matches[0]._data()
+
+
+def save_with_curves(book, curves, path):
+    """Keep openpyxl styles and sheets, import XlsxWriter's local image values."""
+    sheet = 'xl/worksheets/sheet1.xml'
+    types = '[Content_Types].xml'
+    rels = 'xl/_rels/workbook.xml.rels'
+    assert book.worksheets[0].title == 'Kinetic Snapshot'
+    base, images = io.BytesIO(), io.BytesIO()
+    book.save(base)
+    with xlsxwriter.Workbook(images, {'in_memory': True}) as writer:
+        target = writer.add_worksheet()
+        for address, data in curves.items():
+            target.embed_image(address, io.BytesIO(data))
+
+    with zipfile.ZipFile(base) as src, zipfile.ZipFile(images) as img, \
+            zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as dest:
+        for name in src.namelist():
+            if name not in (sheet, types, rels):
+                dest.writestr(name, src.read(name))
+        for part in img.namelist():
+            name = part.lstrip('/')  # XlsxWriter in-memory relationship paths may be absolute.
+            if name == 'xl/metadata.xml' or name.startswith(('xl/media/', 'xl/richData/')):
+                dest.writestr(name, img.read(part))
+
+        # XlsxWriter deduplicates equal images. Use its actual value metadata IDs.
+        refs = {c.attrib['r']: c.attrib['vm'] for c in
+                ET.fromstring(img.read(sheet)).iterfind('.//{*}c[@vm]')}
+        xml = ET.fromstring(src.read(sheet))
+        for cell in xml.iterfind('.//{*}c'):
+            address = cell.get('r')
+            if address in curves:
+                cell.set('vm', refs.pop(address))
+        if refs or len(curves) != len(xml.findall('.//{*}c[@vm]')):
+            raise ValueError('曲线单元格与样品行不一致')
+        dest.writestr(sheet, ET.tostring(xml, encoding='utf-8'))
+
+        manifest = ET.fromstring(src.read(types))
+        extensions = {node.get('Extension') for node in manifest}
+        for node in ET.fromstring(img.read(types)):
+            if (node.get('PartName', '').startswith(('/xl/richData/', '/xl/metadata.xml'))
+                    or (node.get('ContentType').startswith('image/')
+                        and node.get('Extension') not in extensions)):
+                manifest.append(node)
+        dest.writestr(types, ET.tostring(manifest, encoding='utf-8'))
+
+        links = ET.fromstring(src.read(rels))
+        for link in ET.fromstring(img.read(rels)):
+            if link.get('Target').startswith(('metadata.xml', 'richData/')):
+                link.set('Id', 'curve' + link.get('Id'))
+                links.append(link)
+        dest.writestr(rels, ET.tostring(links, encoding='utf-8'))
 
 
 def process(paths, output):
@@ -162,6 +213,9 @@ def process(paths, output):
                 raise ValueError(f'{k}: 无合格拟合，需有且仅有一份最高浓度1000nM报告以保留结果')
             chosen[k] = high[0]
             (nonbinding if all_low else failed_fit).add(k)
+        maxima = sorted(f['cmax'] for _, f in candidates)
+        if any(math.isclose(a,b,rel_tol=1e-9) for a,b in zip(maxima,maxima[1:])):
+            raise ValueError(f'{k}: 最高浓度重复，请选择三份不同浓度范围的报告')
         for r,f in candidates:
             selected=k in chosen and chosen[k][0] is r
             status = ('保留（无结合）' if k in nonbinding else '保留（拟合未通过）' if k in failed_fit else '入选') if selected else '淘汰'
@@ -178,6 +232,7 @@ def process(paths, output):
         return '无结合' if k in nonbinding else '拟合未通过（1000nM保留）' if k in failed_fit else '拟合合格'
 
     # Merge columns by heading so different KD positions cannot mislabel values.
+    curves = {}
     snapshot_headers = {}
     for report in reports:
         for token, col in report['schema']['headers'].items():
@@ -220,7 +275,10 @@ def process(paths, output):
                 if name=='Kinetic Snapshot':
                     for token,col in r['schema']['headers'].items():
                         copycell(src.cell(rr,col),dst.cell(dr,dest_headers[token]))
-                    add_image(src,rr,dst,dr,r['schema']['cols']['fits'],fits_col)
+                    cell = dst.cell(dr, fits_col)
+                    cell.value = '#VALUE!'  # Standard Excel fallback for unsupported rich values.
+                    curves[cell.coordinate] = curve_bytes(src, rr, r['schema']['cols']['fits'])
+                    dst.row_dimensions[dr].height = 135
                     dst.cell(dr,status_col,conclusion(k))
                     dst.cell(dr,status_col+1,r['path'].name)
                 else:
@@ -229,6 +287,8 @@ def process(paths, output):
                     dst.cell(dr,14,conclusion(k))
                     dst.cell(dr,15,r['path'].name)
                 dr+=1
+        if name == 'Kinetic Snapshot':
+            dst.auto_filter.ref = dst.dimensions
     # The original Kinetic Array is a whole-run overview image and cannot represent a mixed-source selection.
     s=out.create_sheet('Kinetic Array',1);s['A1']='混合报告不沿用原始整板总览；各分子拟合曲线见 Kinetic Snapshot。'
     s=out.create_sheet('筛选明细');s.append(['Bay','Position','Ligand Name','来源报告','最高浓度(M)','Response(RU)','KD(M)','Rmax','Res sd','结果','原因'])
@@ -259,32 +319,16 @@ def process(paths, output):
     s.append(['拟合未通过（1000nM保留）',len(failed_fit),''])
     s.column_dimensions['A'].width=45;s.column_dimensions['C'].width=55
     s=out.create_sheet('规则说明')
-    for text in ['最高浓度从 Report Point Analyte G列读取，单位 M，不使用文件名。','按 Bay + Position + Ligand Name 匹配。','结合候选要求最高浓度对应的 I列 Response≥10；重复最高浓度注射全部需达标。','各报告最高浓度Response均<10RU时，判定无结合，必须按最高浓度1000nM报告保留全部对应数据和曲线，不因KD或残差条件删除。缺失Response不判无结合。','无结合行在Kinetic Snapshot、Kinetic Tables和结果汇总中明确标记；保留的原拟合参数不视为合格拟合。','在Kinetic Snapshot前30行检索KD(M)表头，不固定M列；Rmax、Res sd、Fits及分子标识也按表头识别；混合报告按表头对齐数据。','最高浓度≥10×KD，且 0≤Res sd<10%×Rmax，KD和Rmax必须>0。','没有任何报告通过筛选时，按最高浓度1000nM报告保留原结果和曲线；区分无结合与拟合未通过，不删除分子。缺少1000nM报告时停止并提示。','多份通过时选最高浓度最低者；只有1000nM通过时自然只考虑该报告。','筛选明细记录每份候选的结果；缺少分子的报告不产生候选。','未沿用原始整板总览图，避免与混合筛选结果不一致。','三份输入报告的样品标识集合必须一致；最终报告样品数及标识集合必须与原报告完全一致，每个样品一条结果；数量核对页记录核对结果。','源文件保持不变；兼容原模板短于8位的ARGB颜色编码。']:
+    for text in [f'v{VERSION} 曲线需支持单元格内图片的 Microsoft 365 Excel 或 Excel 2024。若显示 #VALUE! 请升级。','最高浓度从 Report Point Analyte G列读取，单位 M，不使用文件名。','按 Bay + Position + Ligand Name 匹配。','结合候选要求最高浓度对应的 I列 Response≥10；重复最高浓度注射全部需达标。','各报告最高浓度Response均<10RU时，判定无结合，必须按最高浓度1000nM报告保留全部对应数据和曲线，不因KD或残差条件删除。缺失Response不判无结合。','无结合行在Kinetic Snapshot、Kinetic Tables和结果汇总中明确标记；保留的原拟合参数不视为合格拟合。','在Kinetic Snapshot前30行检索KD(M)表头，不固定M列；Rmax、Res sd、Fits及分子标识也按表头识别；混合报告按表头对齐数据。','最高浓度≥10×KD，且 0≤Res sd<10%×Rmax，KD和Rmax必须>0。','没有任何报告通过筛选时，按最高浓度1000nM报告保留原结果和曲线；区分无结合与拟合未通过，不删除分子。缺少1000nM报告时停止并提示。','多份通过时选最高浓度最低者；只有1000nM通过时自然只考虑该报告。','筛选明细记录每份候选的结果；缺少分子的报告不产生候选。','未沿用原始整板总览图，避免与混合筛选结果不一致。','三份输入报告的样品标识集合必须一致；最终报告样品数及标识集合必须与原报告完全一致，每个样品一条结果；数量核对页记录核对结果。','源文件保持不变；兼容原模板短于8位的ARGB颜色编码。']:
         s.append([text])
     s.column_dimensions['A'].width=110
     output.parent.mkdir(parents=True,exist_ok=True)
     fd,tmp=tempfile.mkstemp(suffix='.xlsx',dir=output.parent);os.close(fd)
-    try:out.save(tmp);os.replace(tmp,output)
+    try:save_with_curves(out,curves,tmp);os.replace(tmp,output)
     finally:
         if os.path.exists(tmp):os.unlink(tmp)
     counts=defaultdict(int)
     for r,f in chosen.values():counts[r['path'].name]+=1
-    # Reopen so image streams consumed by the merged output cannot affect copies.
-    formatted = output.parent / (output.stem + '_排版副本')
-    formatted.mkdir(exist_ok=True)
-    for index, report in enumerate(reports, 1):
-        path=report['path']
-        w = load(path); sheet = w['Kinetic Snapshot']
-        image_col=report['schema']['cols']['fits']-1
-        sheet.column_dimensions[openpyxl.utils.get_column_letter(image_col+1)].width = (560-5)/7
-        for im in sheet._images:
-            if not hasattr(im.anchor, '_from') or im.anchor._from.col != image_col: continue
-            rr = im.anchor._from.row
-            scale = min(544/im.width, 164/im.height)
-            width, height = im.width*scale, im.height*scale
-            im.anchor = OneCellAnchor(_from=AnchorMarker(col=image_col,row=rr,colOff=int((560-width)/2*9525),rowOff=int((180-height)/2*9525)),ext=XDRPositiveSize2D(int(width*9525),int(height*9525)))
-            sheet.row_dimensions[rr+1].height = 135
-        w.save(formatted / f'{index}_{path.stem}_排版.xlsx')
     return dict(molecules=len(allkeys),selected=len(chosen),binding_selected=len(chosen)-len(nonbinding)-len(failed_fit),no_binding=len(nonbinding),failed_fit_retained=len(failed_fit),count_check="通过",excluded=len(allkeys)-len(chosen),sources=dict(counts))
 
 if __name__=='__main__':

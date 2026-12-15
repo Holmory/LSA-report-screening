@@ -6,9 +6,9 @@
 #include <stdio.h>
 
 int WINAPI wWinMain(HINSTANCE hi,HINSTANCE prev,LPWSTR args,int show){
-    wchar_t base[32768],files[65536]={0},output[32768]=L"LSA筛选报告.xlsx",cmd[131072],python[32768],script[32768],selected[3][32768];
+    static wchar_t base[32768],files[65536]={0},output[32768]=L"LSA筛选报告.xlsx",cmd[131072],python[32768],script[32768],selected[3][32768];
     GetModuleFileNameW(NULL,base,32768);wchar_t *slash=wcsrchr(base,L'\\');if(!slash)return 1;*slash=0;
-    MessageBoxW(NULL,L"请选择三份 LSA Excel 报告（按住 Ctrl 多选）。\n\n自动检索KD表头，不固定列。\n筛选：最高浓度 Response≥10；最高浓度≥10×KD；Res sd<10%×Rmax。\n多份通过时选最高浓度最低的一份。\n各报告最高浓度 Response 均<10 RU：标记无结合。\n任何样品无合格结果时均保留1000 nM原结果，并标记结论。\n最终样品数量和标识必须与原报告一致，可在数量核对页查看。\n\n源文件不会被修改。处理较大的报告可能需要一分钟，请等待结果提示。",L"LSA 报告筛选工具 v1.2",MB_OK|MB_ICONINFORMATION);
+    MessageBoxW(NULL,L"请选择三份 LSA Excel 报告（按住 Ctrl 多选）。\n\n自动检索KD表头，不固定列。\n筛选：最高浓度 Response≥10；最高浓度≥10×KD；Res sd<10%×Rmax。\n多份通过时选最高浓度最低的一份。\n各报告最高浓度 Response 均<10 RU：标记无结合。\n任何样品无合格结果时均保留1000 nM原结果，并标记结论。\n最终样品数量和标识必须与原报告一致，可在数量核对页查看。\n\n曲线需使用支持单元格内图片的 Microsoft 365 Excel 或 Excel 2024。旧版可能显示 #VALUE!，请升级后查看。\n源文件不会被修改。处理较大的报告可能需要一分钟，请等待结果提示。",L"LSA 报告筛选工具 v1.3",MB_OK|MB_ICONINFORMATION);
     OPENFILENAMEW ofn={0};ofn.lStructSize=sizeof(ofn);ofn.lpstrFilter=L"Excel 报告 (*.xlsx)\0*.xlsx\0\0";ofn.lpstrFile=files;ofn.nMaxFile=65536;ofn.Flags=OFN_ALLOWMULTISELECT|OFN_EXPLORER|OFN_FILEMUSTEXIST|OFN_NOCHANGEDIR;ofn.lpstrTitle=L"选择三份 LSA 报告";
     if(!GetOpenFileNameW(&ofn))return 0;
     wchar_t *p=files+wcslen(files)+1;int n=0;
@@ -25,5 +25,5 @@ int WINAPI wWinMain(HINSTANCE hi,HINSTANCE prev,LPWSTR args,int show){
     HWND wait=CreateWindowExW(WS_EX_TOPMOST,L"STATIC",L"正在筛选并生成报告，请稍候……",WS_VISIBLE|WS_CAPTION|SS_CENTER, CW_USEDEFAULT,CW_USEDEFAULT,420,90,NULL,NULL,hi,NULL);
     DWORD rc;while(WaitForSingleObject(pi.hProcess,100)==WAIT_TIMEOUT){MSG msg;while(PeekMessageW(&msg,NULL,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageW(&msg);}}
     GetExitCodeProcess(pi.hProcess,&rc);CloseHandle(pi.hProcess);CloseHandle(pi.hThread);DestroyWindow(wait);
-    MessageBoxW(NULL,rc?L"处理失败。请查看输出文件同名的 .log.txt 获取原因。":L"处理完成！已生成筛选报告、三份输入报告的排版副本及同名 .log.txt 统计文件。",L"LSA 报告筛选工具 v1.2",MB_OK|(rc?MB_ICONERROR:MB_ICONINFORMATION));return rc?1:0;
+    MessageBoxW(NULL,rc?L"处理失败。请查看输出文件同名的 .log.txt 获取原因。":L"处理完成！已生成筛选报告及同名 .log.txt 统计文件。",L"LSA 报告筛选工具 v1.3",MB_OK|(rc?MB_ICONERROR:MB_ICONINFORMATION));return rc?1:0;
 }

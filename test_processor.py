@@ -1,3 +1,5 @@
+import zipfile
+from xml.etree import ElementTree as ET
 import tempfile, unittest, io
 from pathlib import Path
 from PIL import Image as PILImage
@@ -33,11 +35,65 @@ class ScreeningTests(unittest.TestCase):
             if source is not None:self.assertEqual(result['sources'],{f'{source}.xlsx':1})
             self.assertEqual(before,[p.read_bytes() for p in paths])
             w=openpyxl.load_workbook(root/'output.xlsx');s=w['Kinetic Snapshot']
-            self.assertEqual(len(s._images),expected)
-            if expected:
-                self.assertEqual(s._images[0].anchor._from.row,1)
-                self.assertEqual(s.row_dimensions[2].height,135)
-            self.assertEqual(len(list((root/'output_排版副本').glob('*.xlsx'))),3)
+            self.assertFalse(s._images)
+            self.assertEqual(s.row_dimensions[2].height,135)
+            self.assertFalse((root/'output_排版副本').exists())
+            self.assertCurve(root/'output.xlsx', 'R2', (root/'pic.png').read_bytes())
+
+    def assertCurve(self, path, address, expected):
+        with zipfile.ZipFile(path) as z:
+            def xml(name):
+                return ET.fromstring(z.read('xl/' + name))
+            sheet = xml('worksheets/sheet1.xml')
+            self.assertIsNone(sheet.find('{*}drawing'))
+            cell = sheet.find(f'.//{{*}}c[@r="{address}"]')
+            meta = xml('metadata.xml')
+            index = int(cell.attrib['vm']) - 1
+            block = int(meta.find('{*}valueMetadata')[index][0].attrib['v'])
+            value = int(meta.find('{*}futureMetadata')[block].find('.//{*}rvb').attrib['i'])
+            image = int(xml('richData/rdrichvalue.xml')[value][0].text)
+            rid = xml('richData/richValueRel.xml')[image].get(
+                '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id')
+            links = xml('richData/_rels/richValueRel.xml.rels')
+            target = links.find(f'{{*}}Relationship[@Id="{rid}"]').attrib['Target']
+            self.assertEqual(z.read('xl/' + target.removeprefix('../')), expected)
+
+    def test_sort_filter_range_and_image_identity(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = self.fixtures(root, [(c,20,1e-8,9,100) for c in (1e-7,3e-7,1e-6)])
+            buf = io.BytesIO()
+            PILImage.new('RGB',(40,20),'blue').save(buf,'PNG')
+            for path in paths:
+                book = openpyxl.load_workbook(path)
+                for sheet in book:
+                    row = [c.value for c in sheet[sheet.max_row]]
+                    row[0 if sheet.title != 'Kinetic Tables' else 1] = '2'
+                    if sheet.title in ('Kinetic Snapshot','Report Point Analyte'):
+                        row[2] = 'A02'
+                    sheet.append(row)
+                book['Kinetic Snapshot'].add_image(Image(io.BytesIO(buf.getvalue())), 'R3')
+                book.save(path)
+            out = root/'result.xlsx'
+            process(paths, out)
+            sheet = openpyxl.load_workbook(out)['Kinetic Snapshot']
+            self.assertEqual(sheet.auto_filter.ref, 'A1:T3')
+            self.assertCurve(out, 'R2', (root/'pic.png').read_bytes())
+            self.assertCurve(out, 'R3', buf.getvalue())
+
+    def test_duplicate_range_with_unique_winner(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = self.fixtures(root, [(c,20,1e-8,9,100) for c in (1e-7,3e-7,3e-7)])
+            with self.assertRaisesRegex(ValueError,'最高浓度重复'):
+                process(paths,root/'output.xlsx')
+
+    def test_duplicate_fallback_is_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = self.fixtures(root, [(c,1,1e-8,9,100) for c in (1e-7,1e-6,1e-6)])
+            with self.assertRaisesRegex(ValueError,'仅有一份'):
+                process(paths,root/'output.xlsx')
 
     def test_lowest_concentration_and_equality(self):
         self.run_case([(1e-7,10,1e-8,9,100),(3e-7,20,1e-8,9,100),(1e-6,30,1e-8,9,100)],1,0)
@@ -63,7 +119,7 @@ class ScreeningTests(unittest.TestCase):
             self.assertEqual(w['Kinetic Snapshot']['M2'].value,'N/A')
             self.assertEqual(w['Kinetic Tables']['N6'].value,'无结合')
             self.assertEqual(w['结果汇总']['D2'].value,'无结合')
-            self.assertEqual(len(w['Kinetic Snapshot']._images),1)
+            self.assertCurve(root/'out.xlsx', 'R2', (root/'pic.png').read_bytes())
             self.assertIn('保留（无结合）',[r[9] for r in w['筛选明细'].iter_rows(min_row=2,values_only=True)])
 
     def test_missing_response_is_not_nonbinding(self):
@@ -95,8 +151,7 @@ class ScreeningTests(unittest.TestCase):
             self.assertEqual(s['O2'].value,100)
             self.assertEqual(s['Q2'].value,9)
             self.assertEqual(s['T2'].value,'1.xlsx')
-            self.assertEqual(s._images[0].anchor._from.col,17)
-            self.assertEqual(s._images[0].anchor._from.row,1)
+            self.assertCurve(root/'output.xlsx', 'R2', (root/'pic.png').read_bytes())
 
     def test_first_report_kd_moved(self):
         with tempfile.TemporaryDirectory() as td:
