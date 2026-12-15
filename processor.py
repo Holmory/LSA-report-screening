@@ -3,12 +3,10 @@ import copy, io, math, re, sys, zipfile, json, os, tempfile
 from pathlib import Path
 from collections import defaultdict
 import openpyxl
-import xlsxwriter
-from xml.etree import ElementTree as ET
 
 from openpyxl.styles import Font, Alignment
 
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 
 
 def load(path):
@@ -132,58 +130,6 @@ def curve_bytes(src, row, column):
     return matches[0]._data()
 
 
-def save_with_curves(book, curves, path):
-    """Keep openpyxl styles and sheets, import XlsxWriter's local image values."""
-    sheet = 'xl/worksheets/sheet1.xml'
-    types = '[Content_Types].xml'
-    rels = 'xl/_rels/workbook.xml.rels'
-    assert book.worksheets[0].title == 'Kinetic Snapshot'
-    base, images = io.BytesIO(), io.BytesIO()
-    book.save(base)
-    with xlsxwriter.Workbook(images, {'in_memory': True}) as writer:
-        target = writer.add_worksheet()
-        for address, data in curves.items():
-            target.embed_image(address, io.BytesIO(data))
-
-    with zipfile.ZipFile(base) as src, zipfile.ZipFile(images) as img, \
-            zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as dest:
-        for name in src.namelist():
-            if name not in (sheet, types, rels):
-                dest.writestr(name, src.read(name))
-        for part in img.namelist():
-            name = part.lstrip('/')  # XlsxWriter in-memory relationship paths may be absolute.
-            if name == 'xl/metadata.xml' or name.startswith(('xl/media/', 'xl/richData/')):
-                dest.writestr(name, img.read(part))
-
-        # XlsxWriter deduplicates equal images. Use its actual value metadata IDs.
-        refs = {c.attrib['r']: c.attrib['vm'] for c in
-                ET.fromstring(img.read(sheet)).iterfind('.//{*}c[@vm]')}
-        xml = ET.fromstring(src.read(sheet))
-        for cell in xml.iterfind('.//{*}c'):
-            address = cell.get('r')
-            if address in curves:
-                cell.set('vm', refs.pop(address))
-        if refs or len(curves) != len(xml.findall('.//{*}c[@vm]')):
-            raise ValueError('曲线单元格与样品行不一致')
-        dest.writestr(sheet, ET.tostring(xml, encoding='utf-8'))
-
-        manifest = ET.fromstring(src.read(types))
-        extensions = {node.get('Extension') for node in manifest}
-        for node in ET.fromstring(img.read(types)):
-            if (node.get('PartName', '').startswith(('/xl/richData/', '/xl/metadata.xml'))
-                    or (node.get('ContentType').startswith('image/')
-                        and node.get('Extension') not in extensions)):
-                manifest.append(node)
-        dest.writestr(types, ET.tostring(manifest, encoding='utf-8'))
-
-        links = ET.fromstring(src.read(rels))
-        for link in ET.fromstring(img.read(rels)):
-            if link.get('Target').startswith(('metadata.xml', 'richData/')):
-                link.set('Id', 'curve' + link.get('Id'))
-                links.append(link)
-        dest.writestr(rels, ET.tostring(links, encoding='utf-8'))
-
-
 def save_excel2021(book, curves, path):
     """Place each ordinary drawing wholly inside its Fits cell."""
     from openpyxl.drawing.image import Image
@@ -209,7 +155,7 @@ def save_excel2021(book, curves, path):
     book.save(path)
 
 
-def process(paths, output, *, excel2021=False):
+def process(paths, output):
     paths=[Path(p).resolve() for p in paths];output=Path(output).resolve()
     if len(paths)!=3 or len(set(paths))!=3: raise ValueError('请选择三份不同的报告')
     if output in paths: raise ValueError('输出不能覆盖输入报告')
@@ -301,7 +247,6 @@ def process(paths, output, *, excel2021=False):
                     for token,col in r['schema']['headers'].items():
                         copycell(src.cell(rr,col),dst.cell(dr,dest_headers[token]))
                     cell = dst.cell(dr, fits_col)
-                    cell.value = '#VALUE!'  # Standard Excel fallback for unsupported rich values.
                     curves[cell.coordinate] = curve_bytes(src, rr, r['schema']['cols']['fits'])
                     dst.row_dimensions[dr].height = 135
                     dst.cell(dr,status_col,conclusion(k))
@@ -344,16 +289,14 @@ def process(paths, output, *, excel2021=False):
     s.append(['拟合未通过（1000nM保留）',len(failed_fit),''])
     s.column_dimensions['A'].width=45;s.column_dimensions['C'].width=55
     s=out.create_sheet('规则说明')
-    mode = ('Excel 2021 兼容图片，随单元格移动和调整大小。排序请用结果汇总，避免曲线错位。'
-            if excel2021 else '原生单元格图片。若出现 #UNKNOWN! 或 #VALUE!，请重新选择 Excel 2021 兼容模式。')
+    mode = 'Excel 2021 兼容图片，随单元格移动和调整大小。排序请用结果汇总，避免曲线错位。'
     for text in [f'v{VERSION} {mode}','最高浓度从 Report Point Analyte G列读取，单位 M，不使用文件名。','按 Bay + Position + Ligand Name 匹配。','结合候选要求最高浓度对应的 I列 Response≥10；重复最高浓度注射全部需达标。','各报告最高浓度Response均<10RU时，判定无结合，必须按最高浓度1000nM报告保留全部对应数据和曲线，不因KD或残差条件删除。缺失Response不判无结合。','无结合行在Kinetic Snapshot、Kinetic Tables和结果汇总中明确标记；保留的原拟合参数不视为合格拟合。','在Kinetic Snapshot前30行检索KD(M)表头，不固定M列；Rmax、Res sd、Fits及分子标识也按表头识别；混合报告按表头对齐数据。','最高浓度≥10×KD，且 0≤Res sd<10%×Rmax，KD和Rmax必须>0。','没有任何报告通过筛选时，按最高浓度1000nM报告保留原结果和曲线；区分无结合与拟合未通过，不删除分子。缺少1000nM报告时停止并提示。','多份通过时选最高浓度最低者；只有1000nM通过时自然只考虑该报告。','筛选明细记录每份候选的结果；缺少分子的报告不产生候选。','未沿用原始整板总览图，避免与混合筛选结果不一致。','三份输入报告的样品标识集合必须一致；最终报告样品数及标识集合必须与原报告完全一致，每个样品一条结果；数量核对页记录核对结果。','源文件保持不变；兼容原模板短于8位的ARGB颜色编码。']:
         s.append([text])
     s.column_dimensions['A'].width=110
     output.parent.mkdir(parents=True,exist_ok=True)
     fd,tmp=tempfile.mkstemp(suffix='.xlsx',dir=output.parent);os.close(fd)
     try:
-        save = save_excel2021 if excel2021 else save_with_curves
-        save(out, curves, tmp)
+        save_excel2021(out, curves, tmp)
         os.replace(tmp, output)
     finally:
         if os.path.exists(tmp):os.unlink(tmp)
@@ -363,8 +306,7 @@ def process(paths, output, *, excel2021=False):
 
 if __name__=='__main__':
     try:
-        compat = sys.argv[-1] == '--excel2021'
-        result = process(sys.argv[2:-1] if compat else sys.argv[2:], sys.argv[1], excel2021=compat)
+        result = process(sys.argv[2:], sys.argv[1])
         Path(str(sys.argv[1])+'.log.txt').write_text('处理完成\n'+json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')
         print(json.dumps(result,ensure_ascii=True))
     except Exception as e:

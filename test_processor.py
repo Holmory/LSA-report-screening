@@ -1,5 +1,4 @@
 import zipfile
-from xml.etree import ElementTree as ET
 import tempfile, unittest, io
 from pathlib import Path
 from PIL import Image as PILImage
@@ -35,28 +34,19 @@ class ScreeningTests(unittest.TestCase):
             if source is not None:self.assertEqual(result['sources'],{f'{source}.xlsx':1})
             self.assertEqual(before,[p.read_bytes() for p in paths])
             w=openpyxl.load_workbook(root/'output.xlsx');s=w['Kinetic Snapshot']
-            self.assertFalse(s._images)
+            self.assertEqual(len(s._images), expected)
             self.assertEqual(s.row_dimensions[2].height,135)
             self.assertFalse((root/'output_排版副本').exists())
             self.assertCurve(root/'output.xlsx', 'R2', (root/'pic.png').read_bytes())
 
     def assertCurve(self, path, address, expected):
-        with zipfile.ZipFile(path) as z:
-            def xml(name):
-                return ET.fromstring(z.read('xl/' + name))
-            sheet = xml('worksheets/sheet1.xml')
-            self.assertIsNone(sheet.find('{*}drawing'))
-            cell = sheet.find(f'.//{{*}}c[@r="{address}"]')
-            meta = xml('metadata.xml')
-            index = int(cell.attrib['vm']) - 1
-            block = int(meta.find('{*}valueMetadata')[index][0].attrib['v'])
-            value = int(meta.find('{*}futureMetadata')[block].find('.//{*}rvb').attrib['i'])
-            image = int(xml('richData/rdrichvalue.xml')[value][0].text)
-            rid = xml('richData/richValueRel.xml')[image].get(
-                '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id')
-            links = xml('richData/_rels/richValueRel.xml.rels')
-            target = links.find(f'{{*}}Relationship[@Id="{rid}"]').attrib['Target']
-            self.assertEqual(z.read('xl/' + target.removeprefix('../')), expected)
+        sheet = openpyxl.load_workbook(path)['Kinetic Snapshot']
+        cell = sheet[address]
+        self.assertIsNone(cell.value)
+        matches = [im for im in sheet._images
+                   if (im.anchor._from.row, im.anchor._from.col) == (cell.row-1, cell.column-1)]
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0]._data(), expected)
 
     def test_sort_filter_range_and_image_identity(self):
         with tempfile.TemporaryDirectory() as td:
@@ -87,7 +77,7 @@ class ScreeningTests(unittest.TestCase):
             paths = self.fixtures(root, [(c,20,1e-8,9,100) for c in (1e-7,3e-7,1e-6)])
             before = [p.read_bytes() for p in paths]
             output = root/'compat.xlsx'
-            process(paths, output, excel2021=True)
+            process(paths, output)
             self.assertEqual(before, [p.read_bytes() for p in paths])
             with zipfile.ZipFile(output) as z:
                 self.assertFalse(any(n.startswith(('xl/richData/', 'xl/metadata.xml'))
