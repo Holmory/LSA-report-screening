@@ -1,16 +1,17 @@
-# LSA 报告筛选工具 v1.3
+# LSA 报告筛选工具 v1.3.1
 
 ## 下载
 
 - [Windows x64 程序（ZIP，约21 MB）](downloads/LSA-Screening-Windows-x64.zip?raw=true)：完整解压后运行 `LSA-Screening.exe`。
-- [合并筛选报告（XLSX，约19 MB）](downloads/LSA-screened.xlsx?raw=true)
+- [Excel LTSC 2021 兼容报告](downloads/LSA-screened-Excel2021.xlsx?raw=true)
+- [Microsoft 365 / Excel 2024 原生合并筛选报告（XLSX，约19 MB）](downloads/LSA-screened.xlsx?raw=true)
 - [源码打包（ZIP）](downloads/LSA-Screening-source.zip?raw=true)
 
 文件较大时，GitHub 可能不显示预览，可点击文件页面的 **Download raw file** 下载。
 
 Windows 10/11 x64 免安装版：完整解压 `LSA-Screening-Windows-x64.zip`，双击 `LSA-Screening.exe`。无需安装 Python 或 Excel。请勿只移动 exe，需保留同目录 `processor.py` 和 `runtime`。
 
-1. 阅读规则提示，然后在文件选择框中按住 Ctrl 选择三份 `.xlsx`。
+1. 启动时选择图片模式。Excel LTSC 专业增强版 2021 选「是」，支持原生单元格图片的 Microsoft 365 或 Excel 2024 选「否」。然后在文件选择框中按住 Ctrl 选择三份 `.xlsx`。
 2. 指定输出文件，等待完成提示。报告较大时需等待数十秒。
 3. 查看合并报告的“筛选明细”和“规则说明”。仅生成一个合并工作簿和同名 `.log.txt` 统计或错误日志。
 
@@ -18,8 +19,12 @@ Windows 10/11 x64 免安装版：完整解压 `LSA-Screening-Windows-x64.zip`，
 
 ## 曲线查看与兼容性
 
-- 生成报告无需安装 Excel。查看曲线请使用已提供“置于单元格中”功能的 Windows 版 Microsoft 365 Excel 或 Excel 2024。Excel 2021 及更早版本不在支持范围内。若 Fits 显示 `#VALUE!` 或空白，请更新 Excel 或用支持该功能的版本重新打开原输出。请勿用不支持该功能的软件另存覆盖。
-- 曲线以 Excel 原生单元格图片存储在工作簿内，无外部链接或浮动图层。使用 Kinetic Snapshot 表头下拉菜单对整表排序和筛选，避免单独对某一列排序。隐藏行时曲线随样品一同隐藏。
+**Excel 2021** 不能识别原生单元格图片。看到 `#UNKNOWN!` 或 `#VALUE!` 时，请用三份输入重新生成兼容报告，或直接下载上方 Excel 2021 示例。无需安装 Excel 或 Python 即可生成。
+
+兼容模式使用普通嵌入式浮动图片，等比放在 Fits 格内，设置为随单元格移动和调整大小。旧版 Excel 排序或隐藏行时可能错位，建议在“结果汇总”中排序筛选，再按 Bay、Position、Ligand Name 回到未重排的 Kinetic Snapshot 查看曲线。请勿用 Excel 2021 另存覆盖原生报告。
+
+**Microsoft 365 / Excel 2024 原生模式** 使用工作簿内的单元格图片。请用 Kinetic Snapshot 表头菜单整表排序和筛选。
+
 - 在 Excel 中复核示例时，可按 Ligand Name 降序排序，再按结论筛选“无结合”，应显示 38 行。隐藏并恢复一行，检查 Fits 等比显示、无重叠，取消筛选后应恢复 384 行。
 - v1.3 不生成任何排版副本。若样品在多份报告中的最高浓度重复，将提示重新选择不同浓度范围的报告。
 
@@ -47,6 +52,7 @@ Python 3.12：
 python -m pip install -r requirements.txt
 python -m unittest -v
 python processor.py 输出.xlsx 输入1.xlsx 输入2.xlsx 输入3.xlsx
+python processor.py 兼容.xlsx 输入1.xlsx 输入2.xlsx 输入3.xlsx --excel2021
 ```
 
 `processor.py` 为筛选/导出核心；`launcher.c` 为原生 Windows 文件选择和处理状态界面。Windows发行包内置 CPython 3.12.10（python.org 官方 NuGet python 包）、openpyxl 3.1.5、Pillow 11.3.0、et_xmlfile 2.0.0；运行不联网。
@@ -66,6 +72,10 @@ LSA-Screening/
   使用说明.md
   runtime/  # Windows x64 CPython，依赖置于 Lib/site-packages
 ```
+
+## v1.3.1 兼容模式
+
+新增 Excel 2021 导出测试，共 19 项。兼容示例沿用下方的三份输入。Windows LTSC 2021 实机显示尚未验证。
 
 ## v1.3 验证记录
 

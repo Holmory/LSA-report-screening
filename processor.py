@@ -8,7 +8,7 @@ from xml.etree import ElementTree as ET
 
 from openpyxl.styles import Font, Alignment
 
-VERSION = "1.3"
+VERSION = "1.3.1"
 
 
 def load(path):
@@ -184,7 +184,32 @@ def save_with_curves(book, curves, path):
         dest.writestr(rels, ET.tostring(links, encoding='utf-8'))
 
 
-def process(paths, output):
+def save_excel2021(book, curves, path):
+    """Place each ordinary drawing wholly inside its Fits cell."""
+    from openpyxl.drawing.image import Image
+    from openpyxl.drawing.spreadsheet_drawing import AnchorMarker, TwoCellAnchor
+    from openpyxl.utils.units import pixels_to_EMU
+
+    sheet = book['Kinetic Snapshot']
+    for address, data in curves.items():
+        cell = sheet[address]
+        cell.value = None
+        image = Image(io.BytesIO(data))
+        scale = min(536 / image.width, 164 / image.height)
+        width, height = image.width * scale, image.height * scale
+        left, top = (555 - width) / 2, (180 - height) / 2
+
+        def marker(x, y):
+            return AnchorMarker(col=cell.column-1, row=cell.row-1,
+                                colOff=pixels_to_EMU(x), rowOff=pixels_to_EMU(y))
+
+        image.anchor = TwoCellAnchor(editAs="twoCell", _from=marker(left, top),
+                                     to=marker(left + width, top + height))
+        sheet.add_image(image)
+    book.save(path)
+
+
+def process(paths, output, *, excel2021=False):
     paths=[Path(p).resolve() for p in paths];output=Path(output).resolve()
     if len(paths)!=3 or len(set(paths))!=3: raise ValueError('请选择三份不同的报告')
     if output in paths: raise ValueError('输出不能覆盖输入报告')
@@ -319,12 +344,17 @@ def process(paths, output):
     s.append(['拟合未通过（1000nM保留）',len(failed_fit),''])
     s.column_dimensions['A'].width=45;s.column_dimensions['C'].width=55
     s=out.create_sheet('规则说明')
-    for text in [f'v{VERSION} 曲线需支持单元格内图片的 Microsoft 365 Excel 或 Excel 2024。若显示 #VALUE! 请升级。','最高浓度从 Report Point Analyte G列读取，单位 M，不使用文件名。','按 Bay + Position + Ligand Name 匹配。','结合候选要求最高浓度对应的 I列 Response≥10；重复最高浓度注射全部需达标。','各报告最高浓度Response均<10RU时，判定无结合，必须按最高浓度1000nM报告保留全部对应数据和曲线，不因KD或残差条件删除。缺失Response不判无结合。','无结合行在Kinetic Snapshot、Kinetic Tables和结果汇总中明确标记；保留的原拟合参数不视为合格拟合。','在Kinetic Snapshot前30行检索KD(M)表头，不固定M列；Rmax、Res sd、Fits及分子标识也按表头识别；混合报告按表头对齐数据。','最高浓度≥10×KD，且 0≤Res sd<10%×Rmax，KD和Rmax必须>0。','没有任何报告通过筛选时，按最高浓度1000nM报告保留原结果和曲线；区分无结合与拟合未通过，不删除分子。缺少1000nM报告时停止并提示。','多份通过时选最高浓度最低者；只有1000nM通过时自然只考虑该报告。','筛选明细记录每份候选的结果；缺少分子的报告不产生候选。','未沿用原始整板总览图，避免与混合筛选结果不一致。','三份输入报告的样品标识集合必须一致；最终报告样品数及标识集合必须与原报告完全一致，每个样品一条结果；数量核对页记录核对结果。','源文件保持不变；兼容原模板短于8位的ARGB颜色编码。']:
+    mode = ('Excel 2021 兼容图片，随单元格移动和调整大小。排序请用结果汇总，避免曲线错位。'
+            if excel2021 else '原生单元格图片。若出现 #UNKNOWN! 或 #VALUE!，请重新选择 Excel 2021 兼容模式。')
+    for text in [f'v{VERSION} {mode}','最高浓度从 Report Point Analyte G列读取，单位 M，不使用文件名。','按 Bay + Position + Ligand Name 匹配。','结合候选要求最高浓度对应的 I列 Response≥10；重复最高浓度注射全部需达标。','各报告最高浓度Response均<10RU时，判定无结合，必须按最高浓度1000nM报告保留全部对应数据和曲线，不因KD或残差条件删除。缺失Response不判无结合。','无结合行在Kinetic Snapshot、Kinetic Tables和结果汇总中明确标记；保留的原拟合参数不视为合格拟合。','在Kinetic Snapshot前30行检索KD(M)表头，不固定M列；Rmax、Res sd、Fits及分子标识也按表头识别；混合报告按表头对齐数据。','最高浓度≥10×KD，且 0≤Res sd<10%×Rmax，KD和Rmax必须>0。','没有任何报告通过筛选时，按最高浓度1000nM报告保留原结果和曲线；区分无结合与拟合未通过，不删除分子。缺少1000nM报告时停止并提示。','多份通过时选最高浓度最低者；只有1000nM通过时自然只考虑该报告。','筛选明细记录每份候选的结果；缺少分子的报告不产生候选。','未沿用原始整板总览图，避免与混合筛选结果不一致。','三份输入报告的样品标识集合必须一致；最终报告样品数及标识集合必须与原报告完全一致，每个样品一条结果；数量核对页记录核对结果。','源文件保持不变；兼容原模板短于8位的ARGB颜色编码。']:
         s.append([text])
     s.column_dimensions['A'].width=110
     output.parent.mkdir(parents=True,exist_ok=True)
     fd,tmp=tempfile.mkstemp(suffix='.xlsx',dir=output.parent);os.close(fd)
-    try:save_with_curves(out,curves,tmp);os.replace(tmp,output)
+    try:
+        save = save_excel2021 if excel2021 else save_with_curves
+        save(out, curves, tmp)
+        os.replace(tmp, output)
     finally:
         if os.path.exists(tmp):os.unlink(tmp)
     counts=defaultdict(int)
@@ -333,7 +363,8 @@ def process(paths, output):
 
 if __name__=='__main__':
     try:
-        result=process(sys.argv[2:],sys.argv[1])
+        compat = sys.argv[-1] == '--excel2021'
+        result = process(sys.argv[2:-1] if compat else sys.argv[2:], sys.argv[1], excel2021=compat)
         Path(str(sys.argv[1])+'.log.txt').write_text('处理完成\n'+json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')
         print(json.dumps(result,ensure_ascii=True))
     except Exception as e:

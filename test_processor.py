@@ -81,6 +81,28 @@ class ScreeningTests(unittest.TestCase):
             self.assertCurve(out, 'R2', (root/'pic.png').read_bytes())
             self.assertCurve(out, 'R3', buf.getvalue())
 
+    def test_excel2021_compatibility(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = self.fixtures(root, [(c,20,1e-8,9,100) for c in (1e-7,3e-7,1e-6)])
+            before = [p.read_bytes() for p in paths]
+            output = root/'compat.xlsx'
+            process(paths, output, excel2021=True)
+            self.assertEqual(before, [p.read_bytes() for p in paths])
+            with zipfile.ZipFile(output) as z:
+                self.assertFalse(any(n.startswith(('xl/richData/', 'xl/metadata.xml'))
+                                     for n in z.namelist()))
+            sheet = openpyxl.load_workbook(output)['Kinetic Snapshot']
+            self.assertIsNone(sheet['R2'].value)
+            image, = sheet._images
+            self.assertEqual(image._data(), (root/'pic.png').read_bytes())
+            anchor = image.anchor
+            self.assertEqual(anchor.editAs, 'twoCell')
+            for point in (anchor._from, anchor.to):
+                self.assertEqual((point.row, point.col), (1, 17))
+            self.assertLess(anchor._from.rowOff, anchor.to.rowOff)
+            self.assertLess(anchor._from.colOff, anchor.to.colOff)
+
     def test_duplicate_range_with_unique_winner(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
