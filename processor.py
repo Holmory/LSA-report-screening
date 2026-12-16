@@ -80,7 +80,7 @@ def snapshot_key(row, cols):
 def kinetic_score(ka, concentration, koff):
     if ka is None or koff is None or ka < 0 or koff < 0:
         return None
-    # Compare before rounding for display, including both endpoints.
+    # Compare before rounding for display.
     a, c, d = map(lambda n: Decimal(str(n)), (ka, concentration, koff))
     return (a * c + d) * 300
 
@@ -125,8 +125,8 @@ def read(path, kinetic=False):
             reasons = common.copy()
             if score is None:
                 reasons.append('ka 或 kd 缺失、无效或为负')
-            elif not 1 <= score <= 3:
-                reasons.append('(ka×C+kd)×300 ' + ('小于 1' if score < 1 else '大于 3'))
+            elif score < 1:
+                reasons.append('(ka×C+kd)×300 小于 1')
         fits[k] = dict(baseline=baseline, rates=rates, row=row[0].row, roi=row[cols['roi']-1].value, cmax=cmax, response=response,kd=kd,rmax=rmax,sd=sd,reasons=reasons)
     return dict(path=Path(path),w=w,fits=fits,points=points,schema=schema)
 
@@ -364,8 +364,8 @@ def process(paths, output, *, kinetic=False):
                 out[title].column_dimensions[col].width = 23
     s=out.create_sheet('规则说明')
     mode = 'Excel 2021 兼容图片，随单元格移动和调整大小。排序请用结果汇总，避免曲线错位。'
-    version = VERSION + ('-300s' if kinetic else '')
-    rule = ('1 ≤ (ka×C+kd)×300 ≤ 3，C 为最高浓度(M)，ka 为 M⁻¹s⁻¹，kd 为 s⁻¹，KD 仅展示。'
+    version = '1.3.3-300s' if kinetic else VERSION
+    rule = ('(ka×C+kd)×300 ≥ 1，C 为最高浓度(M)，ka 为 M⁻¹s⁻¹，kd 为 s⁻¹，KD 仅展示。'
             if kinetic else '最高浓度≥10×KD，KD必须>0。')
     for text in [f'v{version} {mode}','最高浓度从 Report Point Analyte G列读取，单位 M，不使用文件名。','按 Bay + Position + Ligand Name 匹配。','结合候选要求最高浓度对应的 I列 Response≥10；重复最高浓度注射全部需达标。','各报告最高浓度Response均<10RU时，判定无结合，必须按最高浓度1000nM报告保留全部对应数据和曲线，不因KD或残差条件删除。缺失Response不判无结合。','无结合行在Kinetic Snapshot、Kinetic Tables和结果汇总中明确标记；保留的原拟合参数不视为合格拟合。','在Kinetic Snapshot前30行检索KD(M)表头，不固定M列；Rmax、Res sd、Fits及分子标识也按表头识别；混合报告按表头对齐数据。',rule,'0≤Res sd<10%×Rmax，Rmax必须>0。','没有任何报告通过筛选时，按最高浓度1000nM报告保留原结果和曲线；区分无结合与拟合未通过，不删除分子。缺少1000nM报告时停止并提示。','多份通过时选最高浓度最低者；只有1000nM通过时自然只考虑该报告。','筛选明细记录每份候选的结果；缺少分子的报告不产生候选。','未沿用原始整板总览图，避免与混合筛选结果不一致。','三份输入报告的样品标识集合必须一致；最终报告样品数及标识集合必须与原报告完全一致，每个样品一条结果；数量核对页记录核对结果。','源文件保持不变；兼容原模板短于8位的ARGB颜色编码。']:
         s.append([text])

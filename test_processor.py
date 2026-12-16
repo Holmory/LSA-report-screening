@@ -107,7 +107,7 @@ class ScreeningTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'仅有一份'):
                 process(paths,root/'output.xlsx')
 
-    def test_kinetic_inclusive_boundaries(self):
+    def test_kinetic_score_calculation(self):
         from processor import kinetic_score
         self.assertEqual(kinetic_score(10000, 1e-7, .009), 3)
         self.assertLess(kinetic_score(10000, 1e-7, .00233), 1)
@@ -120,7 +120,7 @@ class ScreeningTests(unittest.TestCase):
             root = Path(td)
             paths = self.fixtures(root, [(c,20,kd,9,100) for c,kd in
                                          [(1e-7,1e-8),(3e-7,'N/A'),(1e-6,1e-8)]])
-            for path, off in zip(paths, [.00901, .007, .001]):
+            for path, off in zip(paths, [.002, .007, .001]):
                 w = openpyxl.load_workbook(path)
                 s = w['Kinetic Snapshot']
                 s['I1'],s['K1'] = 'ka (M-1s-1)', 'kd (s-1)'
@@ -137,6 +137,27 @@ class ScreeningTests(unittest.TestCase):
             self.assertEqual(w['结果汇总']['N2'].value, 3)
             self.assertEqual(w['版本对比']['D2'].value, '来源变化')
             self.assertEqual(w['版本对比']['G2'].value, '0.xlsx')
+
+    def test_kinetic_no_upper_limit(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = self.fixtures(root, [(c,20,1e-8,9,100) for c in (1e-7,3e-7,1e-6)])
+            output = root/'new.xlsx'
+            result = process(paths, output, kinetic=True)
+            self.assertEqual(result['sources'], {'0.xlsx':1})
+            self.assertEqual(result['binding_selected'], 1)
+            sheet = openpyxl.load_workbook(output)['筛选明细']
+            self.assertGreater(sheet['N2'].value, 3)
+            self.assertEqual(sheet['J2'].value, '入选')
+
+    def test_kinetic_lower_limit_inclusive(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = self.fixtures(root, [(c,20,1e-8,9,100) for c in (1e-7,3e-7,1e-6)])
+            with patch('processor.kinetic_score', side_effect=[0.999999, 1, 4]):
+                result = process(paths, root/'new.xlsx', kinetic=True)
+            self.assertEqual(result['sources'], {'1.xlsx':1})
 
     def test_kinetic_missing_rate_fallback(self):
         with tempfile.TemporaryDirectory() as td:

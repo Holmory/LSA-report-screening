@@ -7,7 +7,7 @@
 
 #ifdef LSA_300S
 #define RULE_ARG L" --300s"
-#define APP_TITLE L"LSA 报告筛选工具 v1.3.2-300s"
+#define APP_TITLE L"LSA 报告筛选工具 v1.3.3-300s"
 #else
 #define RULE_ARG L""
 #define APP_TITLE L"LSA 报告筛选工具 v1.3.2"
@@ -18,7 +18,7 @@ int WINAPI wWinMain(HINSTANCE hi,HINSTANCE prev,LPWSTR args,int show){
     GetModuleFileNameW(NULL,base,32768);wchar_t *slash=wcsrchr(base,L'\\');if(!slash)return 1;*slash=0;
 #ifdef LSA_300S
     wcscpy(output,L"LSA筛选报告-300s.xlsx");
-    MessageBoxW(NULL,L"请选择三份 LSA Excel 报告（按住 Ctrl 多选）。\n\nC 取样品最高浓度（M），ka、kd 按表头读取。\n筛选：最高浓度 Response≥10；1 ≤ (ka×C+kd)×300 ≤ 3；Res sd<10%×Rmax。\n多份通过时选最高浓度最低的一份。\n各报告最高浓度 Response 均<10 RU：标记无结合。\n任何样品无合格结果时均保留1000 nM原结果，并标记结论。\n最终样品数量和标识必须与原报告一致，请在版本对比页查看差异。\n\n曲线自动按 Excel 2021 兼容格式导出，请在结果汇总中排序。源文件不会被修改。",L"LSA 报告筛选工具 v1.3.2-300s",MB_OK|MB_ICONINFORMATION);
+    MessageBoxW(NULL,L"请选择三份 LSA Excel 报告（按住 Ctrl 多选）。\n\nC 取样品最高浓度（M），ka、kd 按表头读取。\n筛选：最高浓度 Response≥10；(ka×C+kd)×300 ≥ 1；Res sd<10%×Rmax。\n多份通过时选最高浓度最低的一份。\n各报告最高浓度 Response 均<10 RU：标记无结合。\n任何样品无合格结果时均保留1000 nM原结果，并标记结论。\n最终样品数量和标识必须与原报告一致，请在版本对比页查看差异。\n\n曲线自动按 Excel 2021 兼容格式导出，请在结果汇总中排序。源文件不会被修改。",L"LSA 报告筛选工具 v1.3.3-300s",MB_OK|MB_ICONINFORMATION);
 #else
     MessageBoxW(NULL,L"请选择三份 LSA Excel 报告（按住 Ctrl 多选）。\n\n自动检索KD表头，不固定列。\n筛选：最高浓度 Response≥10；最高浓度≥10×KD；Res sd<10%×Rmax。\n多份通过时选最高浓度最低的一份。\n各报告最高浓度 Response 均<10 RU：标记无结合。\n任何样品无合格结果时均保留1000 nM原结果，并标记结论。\n最终样品数量和标识必须与原报告一致，可在数量核对页查看。\n\n曲线自动按 Excel 2021 兼容格式导出，请在结果汇总中排序。源文件不会被修改。",L"LSA 报告筛选工具 v1.3.2",MB_OK|MB_ICONINFORMATION);
 #endif
