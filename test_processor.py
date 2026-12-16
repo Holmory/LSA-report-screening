@@ -107,6 +107,51 @@ class ScreeningTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'仅有一份'):
                 process(paths,root/'output.xlsx')
 
+    def test_kinetic_inclusive_boundaries(self):
+        from processor import kinetic_score
+        self.assertEqual(kinetic_score(10000, 1e-7, .009), 3)
+        self.assertLess(kinetic_score(10000, 1e-7, .00233), 1)
+        self.assertGreater(kinetic_score(10000, 1e-7, .00234), 1)
+        self.assertIsNone(kinetic_score(None, 1e-7, .005))
+        self.assertIsNone(kinetic_score(10000, 1e-7, -1))
+
+    def test_kinetic_switches_source_and_ignores_equilibrium_kd(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = self.fixtures(root, [(c,20,kd,9,100) for c,kd in
+                                         [(1e-7,1e-8),(3e-7,'N/A'),(1e-6,1e-8)]])
+            for path, off in zip(paths, [.00901, .007, .001]):
+                w = openpyxl.load_workbook(path)
+                s = w['Kinetic Snapshot']
+                s['I1'],s['K1'] = 'ka (M-1s-1)', 'kd (s-1)'
+                s['J1'],s['L1'] = 'ka (M-1s-1) Error', 'kd (s-1) Error'
+                s['I2'],s['K2'] = '1e4', off
+                w.save(path)
+            order = list(range(1,19))
+            order[8],order[10] = order[10],order[8]
+            self.reorder_snapshot(paths[1], order)
+            out = root/'new.xlsx'
+            result = process(paths, out, kinetic=True)
+            self.assertEqual(result['sources'], {'1.xlsx':1})
+            w = openpyxl.load_workbook(out)
+            self.assertEqual(w['结果汇总']['N2'].value, 3)
+            self.assertEqual(w['版本对比']['D2'].value, '来源变化')
+            self.assertEqual(w['版本对比']['G2'].value, '0.xlsx')
+
+    def test_kinetic_missing_rate_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = self.fixtures(root, [(c,20,1e-8,9,100) for c in (1e-7,3e-7,1e-6)])
+            for path in paths:
+                w = openpyxl.load_workbook(path)
+                w['Kinetic Snapshot']['K2'] = 'N/A'
+                w.save(path)
+            out = root/'new.xlsx'
+            result = process(paths, out, kinetic=True)
+            self.assertEqual(result['failed_fit_retained'], 1)
+            self.assertEqual(result['sources'], {'2.xlsx':1})
+            self.assertIn('无效',openpyxl.load_workbook(out)['筛选明细']['K2'].value)
+
     def test_lowest_concentration_and_equality(self):
         self.run_case([(1e-7,10,1e-8,9,100),(3e-7,20,1e-8,9,100),(1e-6,30,1e-8,9,100)],1,0)
     def test_only_1000_response_passes(self):

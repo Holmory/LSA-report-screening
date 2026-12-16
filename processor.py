@@ -1,6 +1,8 @@
 """LSA screening: concentrations are always in M; source workbooks are never modified."""
 import copy, io, math, re, sys, zipfile, json, os, tempfile
 from pathlib import Path
+from decimal import Decimal
+from collections import Counter
 from collections import defaultdict
 import openpyxl
 
@@ -42,7 +44,7 @@ def header_token(value):
     return re.sub(r'[^a-z0-9]', '', text.casefold())
 
 
-def snapshot_schema(sheet):
+def snapshot_schema(sheet, kinetic=False):
     for row in sheet.iter_rows(max_row=min(sheet.max_row, 30)):
         kd_cells = [c for c in row if header_token(c.value) == 'kdm']
         if not kd_cells: continue
@@ -53,6 +55,8 @@ def snapshot_schema(sheet):
                    'ligand': {'ligandname'}, 'kd': {'kdm'},
                    'rmax': {'rmax', 'rmaxru'}, 'sd': {'ressd', 'ressdru'},
                    'fits': {'fits'}}
+        if kinetic:
+            aliases.update(ka={'ka', 'kam1s1'}, koff={'kd', 'kds1'})
         for field, names in aliases.items():
             matches = [c.column for c in row if header_token(c.value) in names]
             if len(matches) != 1:
@@ -73,12 +77,20 @@ def snapshot_key(row, cols):
     return tuple(str(row[cols[f]-1].value or '').strip() for f in ('bay','position','ligand'))
 
 
-def read(path):
+def kinetic_score(ka, concentration, koff):
+    if ka is None or koff is None or ka < 0 or koff < 0:
+        return None
+    # Compare before rounding for display, including both endpoints.
+    a, c, d = map(lambda n: Decimal(str(n)), (ka, concentration, koff))
+    return (a * c + d) * 300
+
+
+def read(path, kinetic=False):
     w = load(path)
     for name in ('Kinetic Snapshot','Kinetic Tables','Report Point Analyte','Report Point Immobilization'):
         if name not in w: raise ValueError(f'{Path(path).name}: 缺少工作表 {name}')
     s = w['Kinetic Snapshot']; a = w['Report Point Analyte']
-    schema = snapshot_schema(s); cols = schema['cols']
+    schema = snapshot_schema(s, kinetic); cols = schema['cols']
     if header_token(a['G3'].value) != 'conc' or header_token(a['I3'].value) != 'ru':
         raise ValueError(f'{Path(path).name}: 表头不符合提供的 LSA 模板')
     points = defaultdict(list)
@@ -100,9 +112,22 @@ def read(path):
         kd, rmax, sd = (num(row[cols[field]-1].value) for field in ('kd','rmax','sd'))
         reasons = []
         if response is None or response < 10: reasons.append('最高浓度 Response<10 或缺失')
-        if kd is None or kd <= 0 or cmax < 10*kd: reasons.append('最高浓度<10×KD 或 KD无效')
         if rmax is None or rmax <= 0 or sd is None or sd < 0 or sd >= .1*rmax: reasons.append('Res sd≥10%×Rmax 或参数无效')
-        fits[k] = dict(row=row[0].row, roi=row[cols['roi']-1].value, cmax=cmax, response=response,kd=kd,rmax=rmax,sd=sd,reasons=reasons)
+        common = reasons.copy()
+        if kd is None or kd <= 0 or cmax < 10*kd:
+            reasons.append('最高浓度<10×KD 或 KD无效')
+        baseline = reasons
+        rates = []
+        if kinetic:
+            ka, koff = (num(row[cols[field]-1].value) for field in ('ka','koff'))
+            score = kinetic_score(ka, cmax, koff)
+            rates = [ka, koff, score]
+            reasons = common.copy()
+            if score is None:
+                reasons.append('ka 或 kd 缺失、无效或为负')
+            elif not 1 <= score <= 3:
+                reasons.append('(ka×C+kd)×300 ' + ('小于 1' if score < 1 else '大于 3'))
+        fits[k] = dict(baseline=baseline, rates=rates, row=row[0].row, roi=row[cols['roi']-1].value, cmax=cmax, response=response,kd=kd,rmax=rmax,sd=sd,reasons=reasons)
     return dict(path=Path(path),w=w,fits=fits,points=points,schema=schema)
 
 
@@ -155,11 +180,50 @@ def save_excel2021(book, curves, path):
     book.save(path)
 
 
-def process(paths, output):
+def select_fit(k, candidates, rule):
+    valid=[(r,f) for r,f in candidates if not f[rule]]
+    all_low = all(f['response'] is not None and f['response'] < 10 for r,f in candidates)
+    if valid:
+        cmin=min(f['cmax'] for r,f in valid)
+        best=[(r,f) for r,f in valid if math.isclose(f['cmax'],cmin,rel_tol=1e-9)]
+        if len(best)>1: raise ValueError(f'{k}: 多份合格报告最高浓度相同，无法唯一选择')
+        return best[0], '拟合合格'
+    else:
+        high = [(r,f) for r,f in candidates if math.isclose(f['cmax'], 1e-6, rel_tol=1e-9)]
+        if len(high) != 1:
+            raise ValueError(f'{k}: 无合格拟合，需有且仅有一份最高浓度1000nM报告以保留结果')
+        return high[0], '无结合' if all_low else '拟合未通过（1000nM保留）'
+
+
+def add_comparison(book, rows):
+    sheet = book.create_sheet('版本对比')
+    sheet.append(['Bay','Position','Ligand Name','差异','原版结论','300s 结论','原版来源','300s 来源',
+                  '原来源 300s 值','新来源 300s 值','原来源按新规判定','新来源按原规判定'])
+    counts = Counter(row[3] for row in rows)
+    for row in sorted(rows, key=lambda r: r[3] == '一致'):
+        sheet.append(row)
+    sheet.auto_filter.ref = sheet.dimensions
+    sheet.freeze_panes = 'D2'
+    for col, width in zip('ABCDEFGHIJKL', [9,12,32,20,32,32,22,22,20,20,55,55]):
+        sheet.column_dimensions[col].width = width
+    for cell in sheet[1]:
+        cell.font = Font(bold=True, color='FFFFFF')
+        cell.fill = openpyxl.styles.PatternFill('solid', fgColor='204665')
+    for cell in sheet['D'][1:]:
+        if cell.value != '一致':
+            cell.fill = openpyxl.styles.PatternFill('solid', fgColor='FFE3AA')
+    summary = book['数量核对']
+    for label in ['结论变化','来源变化','结论和来源变化','一致']:
+        summary.append(['版本对比 · '+label, counts[label], '互斥分类'])
+
+
+def process(paths, output, *, kinetic=False):
     paths=[Path(p).resolve() for p in paths];output=Path(output).resolve()
     if len(paths)!=3 or len(set(paths))!=3: raise ValueError('请选择三份不同的报告')
     if output in paths: raise ValueError('输出不能覆盖输入报告')
-    reports=[read(p) for p in paths]
+    reports=[read(p, kinetic) for p in paths]
+    comparison = []
+    extra = ['ka (M⁻¹s⁻¹)', 'kd (s⁻¹)', '(ka×C+kd)×300'] if kinetic else []
     reference = set(reports[0]['fits'])
     if not reference: raise ValueError('输入报告没有可识别的样品')
     for report in reports[1:]:
@@ -171,22 +235,27 @@ def process(paths, output):
     chosen={}; audit=[]; nonbinding=set(); failed_fit=set()
     for k in allkeys:
         candidates=[(r,r['fits'][k]) for r in reports if k in r['fits']]
-        valid=[(r,f) for r,f in candidates if not f['reasons']]
-        all_low = all(f['response'] is not None and f['response'] < 10 for r,f in candidates)
-        if valid:
-            cmin=min(f['cmax'] for r,f in valid)
-            best=[(r,f) for r,f in valid if math.isclose(f['cmax'],cmin,rel_tol=1e-9)]
-            if len(best)>1: raise ValueError(f'{k}: 多份合格报告最高浓度相同，无法唯一选择')
-            chosen[k]=best[0]
-        else:
-            high = [(r,f) for r,f in candidates if math.isclose(f['cmax'], 1e-6, rel_tol=1e-9)]
-            if len(high) != 1:
-                raise ValueError(f'{k}: 无合格拟合，需有且仅有一份最高浓度1000nM报告以保留结果')
-            chosen[k] = high[0]
-            (nonbinding if all_low else failed_fit).add(k)
+        chosen[k], status = select_fit(k, candidates, 'reasons')
+        if status == '无结合':
+            nonbinding.add(k)
+        elif status != '拟合合格':
+            failed_fit.add(k)
         maxima = sorted(f['cmax'] for _, f in candidates)
         if any(math.isclose(a,b,rel_tol=1e-9) for a,b in zip(maxima,maxima[1:])):
             raise ValueError(f'{k}: 最高浓度重复，请选择三份不同浓度范围的报告')
+        if kinetic:
+            old, old_status = select_fit(k, candidates, 'baseline')
+            new = chosen[k]
+            changes = []
+            if old_status != status:
+                changes.append('结论')
+            if old[0] is not new[0]:
+                changes.append('来源')
+            comparison.append([*k, '和'.join(changes)+'变化' if changes else '一致',
+                               old_status, status, old[0]['path'].name, new[0]['path'].name,
+                               old[1]['rates'][2], new[1]['rates'][2],
+                               '；'.join(old[1]['reasons']) or '通过',
+                               '；'.join(new[1]['baseline']) or '通过'])
         for r,f in candidates:
             selected=k in chosen and chosen[k][0] is r
             status = ('保留（无结合）' if k in nonbinding else '保留（拟合未通过）' if k in failed_fit else '入选') if selected else '淘汰'
@@ -195,7 +264,7 @@ def process(paths, output):
                 reason = '无结合：按1000nM报告保留原数据和曲线；原拟合参数不视为合格拟合。' + reason
             if selected and k in failed_fit:
                 reason = '无合格拟合：按1000nM报告保留原数据和曲线；不视为合格拟合。' + reason
-            audit.append([*k,r['path'].name,f['cmax'],f['response'],f['kd'],f['rmax'],f['sd'],status,reason])
+            audit.append([*k,r['path'].name,f['cmax'],f['response'],f['kd'],f['rmax'],f['sd'],status,reason,*f['rates']])
     if set(chosen) != reference:
         raise ValueError('样品完整性核对失败：输出样品与输入不一致，未生成报告')
 
@@ -261,16 +330,16 @@ def process(paths, output):
             dst.auto_filter.ref = dst.dimensions
     # The original Kinetic Array is a whole-run overview image and cannot represent a mixed-source selection.
     s=out.create_sheet('Kinetic Array',1);s['A1']='混合报告不沿用原始整板总览；各分子拟合曲线见 Kinetic Snapshot。'
-    s=out.create_sheet('筛选明细');s.append(['Bay','Position','Ligand Name','来源报告','最高浓度(M)','Response(RU)','KD(M)','Rmax','Res sd','结果','原因'])
+    s=out.create_sheet('筛选明细');s.append(['Bay','Position','Ligand Name','来源报告','最高浓度(M)','Response(RU)','KD(M)','Rmax','Res sd','结果','原因',*extra])
     for row in audit:s.append(row)
     s.freeze_panes='A2';s.auto_filter.ref=s.dimensions
     for c in s[1]:c.font=Font(bold=True)
     for col in ('C','D','K'):s.column_dimensions[col].width=55
     for col in ('E','F','G','H','I'):s.column_dimensions[col].width=20
     s=out.create_sheet('结果汇总')
-    s.append(['Bay','Position','Ligand Name','结论','来源报告','最高浓度(M)','Response(RU)','KD(M)','Rmax','Res sd','备注'])
+    s.append(['Bay','Position','Ligand Name','结论','来源报告','最高浓度(M)','Response(RU)','KD(M)','Rmax','Res sd','备注',*extra])
     for k,(r,f) in chosen.items():
-        s.append([*k,conclusion(k),r['path'].name,f['cmax'],f['response'],f['kd'],f['rmax'],f['sd'], '按1000nM原结果汇报，不视为合格拟合' if k in nonbinding or k in failed_fit else ''])
+        s.append([*k,conclusion(k),r['path'].name,f['cmax'],f['response'],f['kd'],f['rmax'],f['sd'], '按1000nM原结果汇报，不视为合格拟合' if k in nonbinding or k in failed_fit else '',*f['rates']])
     s.freeze_panes='A2'; s.auto_filter.ref=s.dimensions
     for col in ('C','E','K'): s.column_dimensions[col].width=55
     for col in ('D','F','G','H','I','J'): s.column_dimensions[col].width=20
@@ -288,9 +357,17 @@ def process(paths, output):
     s.append(['无结合（1000nM保留）',len(nonbinding),''])
     s.append(['拟合未通过（1000nM保留）',len(failed_fit),''])
     s.column_dimensions['A'].width=45;s.column_dimensions['C'].width=55
+    if kinetic:
+        add_comparison(out, comparison)
+        for title in ('筛选明细','结果汇总'):
+            for col in 'LMN':
+                out[title].column_dimensions[col].width = 23
     s=out.create_sheet('规则说明')
     mode = 'Excel 2021 兼容图片，随单元格移动和调整大小。排序请用结果汇总，避免曲线错位。'
-    for text in [f'v{VERSION} {mode}','最高浓度从 Report Point Analyte G列读取，单位 M，不使用文件名。','按 Bay + Position + Ligand Name 匹配。','结合候选要求最高浓度对应的 I列 Response≥10；重复最高浓度注射全部需达标。','各报告最高浓度Response均<10RU时，判定无结合，必须按最高浓度1000nM报告保留全部对应数据和曲线，不因KD或残差条件删除。缺失Response不判无结合。','无结合行在Kinetic Snapshot、Kinetic Tables和结果汇总中明确标记；保留的原拟合参数不视为合格拟合。','在Kinetic Snapshot前30行检索KD(M)表头，不固定M列；Rmax、Res sd、Fits及分子标识也按表头识别；混合报告按表头对齐数据。','最高浓度≥10×KD，且 0≤Res sd<10%×Rmax，KD和Rmax必须>0。','没有任何报告通过筛选时，按最高浓度1000nM报告保留原结果和曲线；区分无结合与拟合未通过，不删除分子。缺少1000nM报告时停止并提示。','多份通过时选最高浓度最低者；只有1000nM通过时自然只考虑该报告。','筛选明细记录每份候选的结果；缺少分子的报告不产生候选。','未沿用原始整板总览图，避免与混合筛选结果不一致。','三份输入报告的样品标识集合必须一致；最终报告样品数及标识集合必须与原报告完全一致，每个样品一条结果；数量核对页记录核对结果。','源文件保持不变；兼容原模板短于8位的ARGB颜色编码。']:
+    version = VERSION + ('-300s' if kinetic else '')
+    rule = ('1 ≤ (ka×C+kd)×300 ≤ 3，C 为最高浓度(M)，ka 为 M⁻¹s⁻¹，kd 为 s⁻¹，KD 仅展示。'
+            if kinetic else '最高浓度≥10×KD，KD必须>0。')
+    for text in [f'v{version} {mode}','最高浓度从 Report Point Analyte G列读取，单位 M，不使用文件名。','按 Bay + Position + Ligand Name 匹配。','结合候选要求最高浓度对应的 I列 Response≥10；重复最高浓度注射全部需达标。','各报告最高浓度Response均<10RU时，判定无结合，必须按最高浓度1000nM报告保留全部对应数据和曲线，不因KD或残差条件删除。缺失Response不判无结合。','无结合行在Kinetic Snapshot、Kinetic Tables和结果汇总中明确标记；保留的原拟合参数不视为合格拟合。','在Kinetic Snapshot前30行检索KD(M)表头，不固定M列；Rmax、Res sd、Fits及分子标识也按表头识别；混合报告按表头对齐数据。',rule,'0≤Res sd<10%×Rmax，Rmax必须>0。','没有任何报告通过筛选时，按最高浓度1000nM报告保留原结果和曲线；区分无结合与拟合未通过，不删除分子。缺少1000nM报告时停止并提示。','多份通过时选最高浓度最低者；只有1000nM通过时自然只考虑该报告。','筛选明细记录每份候选的结果；缺少分子的报告不产生候选。','未沿用原始整板总览图，避免与混合筛选结果不一致。','三份输入报告的样品标识集合必须一致；最终报告样品数及标识集合必须与原报告完全一致，每个样品一条结果；数量核对页记录核对结果。','源文件保持不变；兼容原模板短于8位的ARGB颜色编码。']:
         s.append([text])
     s.column_dimensions['A'].width=110
     output.parent.mkdir(parents=True,exist_ok=True)
@@ -306,7 +383,8 @@ def process(paths, output):
 
 if __name__=='__main__':
     try:
-        result = process(sys.argv[2:], sys.argv[1])
+        kinetic = sys.argv[-1] == '--300s'
+        result = process(sys.argv[2:-1] if kinetic else sys.argv[2:], sys.argv[1], kinetic=kinetic)
         Path(str(sys.argv[1])+'.log.txt').write_text('处理完成\n'+json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')
         print(json.dumps(result,ensure_ascii=True))
     except Exception as e:

@@ -1,6 +1,23 @@
 # LSA 报告筛选工具 v1.3.2
 
-## 下载
+## 300 秒平行版
+
+- [下载 Windows x64 平行版程序](downloads/LSA-300s-Windows-x64.zip?raw=true)
+- [下载版本对比表（不含曲线）](downloads/LSA-comparison.xlsx?raw=true)
+- [下载平行版完整报告](downloads/LSA-300s.xlsx?raw=true)
+- [下载平行版源码](downloads/LSA-300s-source.zip?raw=true)
+
+完整解压至独立目录，运行 `LSA-300s.exe`，按住 Ctrl 选择三份输入报告。默认输出 `LSA筛选报告-300s.xlsx`。原版下载和程序保持不变。两版均采用 Excel 2021 兼容图片，建议在“版本对比”或“结果汇总”中排序。
+
+只有平行版将 C ≥ 10 × KD 替换为 **1 ≤ (ka × C + kd) × 300 ≤ 3**。C 取每份报告中该样品的最高浓度（M）。按 Kinetic Snapshot 表头读取结合速率 ka（M⁻¹s⁻¹）和解离速率 kd（s⁻¹），时间固定为 300 秒，所得数值无量纲。缺失、非有限或负速率按未通过处理。KD (M) 用于展示和复算原规则。Response、残差、低浓度优先和 1000 nM 回退规则沿用原版。
+
+“版本对比”按 Bay、Position、Ligand Name 一一对应。差异按最终结论和选中来源两项划分。最后两列交叉检查原来源在新规则下、新来源在原规则下能否通过。所有候选的计算值和判定原因见“筛选明细”。
+
+同一批历史副本的 384 个样品中，原版 324 个合格，平行版 11 个合格，其中 9 个两版均合格，2 个仅平行版合格。38 个无结合样品未变。仅结论变化 10 个，仅来源变化 9 个，两者都变 307 个，两者不变 58 个。结果用于规则差异比较。
+
+开发时在下文 Python 命令末尾加 `--300s`，编译启动器时加 `-DLSA_300S` 并将输出名改为 `LSA-300s.exe`。22 项测试通过，Windows 界面尚未实机验证。
+
+## 原版下载
 
 - [Windows x64 程序（ZIP，约21 MB）](downloads/LSA-Screening-Windows-x64.zip?raw=true)：完整解压后运行 `LSA-Screening.exe`。
 - [合并筛选报告（Excel 2021 兼容格式）](downloads/LSA-screened.xlsx?raw=true)
@@ -23,7 +40,7 @@ Windows 10/11 x64 免安装版：完整解压 `LSA-Screening-Windows-x64.zip`，
 
 如果旧报告显示 `#UNKNOWN!`，请用三份输入重新生成报告。程序不会生成排版副本。
 
-## 筛选规则
+## 原版筛选规则
 
 - 以 Bay + Position + Ligand Name 匹配分子/检测位置，避免同名不同位置混淆。
 - 从每份报告 Report Point Analyte 的 G 列读取每个分子的最高浓度（M），不使用文件名推断。
